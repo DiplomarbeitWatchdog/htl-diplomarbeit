@@ -1,32 +1,254 @@
 \chapter{Praktische Realisierung}
-\abschnittsautor{B. Beispiel}
+\abschnittsautor{Dervishi Drilon}
 
-Das Kernkapitel: Was habt ihr gebaut, welche Entscheidungen habt ihr dabei
-getroffen und warum? Beschreibt Entscheidungen mit ihren Alternativen, nicht
-nur das Endergebnis.
+In diesem Kapitel beschreiben wir die erste Phase des Prototyps, den signaturbasierten
+YARA-Scanner. Er ist die Grundlage für die späteren Phasen, in denen
+polymorphe Schadsoftware mit KI-Methoden erkannt werden soll. Die Umsetzung
+erfolgte unter Windows~11 mit Python~3.13 und der Bibliothek \texttt{yara-python}
+in Version~4.5.4. Wir haben das Kapitel nach Aufgaben geteilt: Der erste Teil
+behandelt den Kern des Scanners, also das Laden der Regeln, das Durchlaufen der
+Ordner und die Prüfung einer einzelnen Datei. Der zweite Teil behandelt die
+Steuerung des Gesamtablaufs, den Cache, die Tests, die Messungen und die
+Analyse der Regeln.
 
-\section{Umsetzung Teilbereich A}
+Die Entwicklung verlief in mehreren Schritten. Zuerst luden wir die Regeln und
+scannten eine einzelne Datei. Danach folgte Version~1 mit rekursivem Scan,
+Fehlerbehandlung und Ausschlussordnern. Beim Testen fiel ein Problem auf, das
+wir in Abschnitt~\ref{sec:umlaut} beschreiben. Version~2 behob dieses Problem,
+vereinfachte den Code und ergänzte den Cache. Zum Schluss analysierten wir die
+vorhandenen Regeln, ohne sie zu verändern.
 
-Kurze Codeausschnitte bindet ihr als Listing ein -- nicht als Screenshot:
+\section{Umsetzung des Scanner-Kerns}
+\abschnittsautor{Dervishi Drilon}
 
-\begin{lstlisting}[language=Python, caption={Beispiel für ein Quellcode-Listing}, label=code:beispiel]
-def berechne_gesamtpreis(positionen):
-    """Summiert die Positionen eines Warenkorbs."""
-    return sum(p.menge * p.einzelpreis for p in positionen)
+\subsection{Aufbau und Aufteilung in Funktionen}
+
+Der Scanner besteht aus wenigen, klar getrennten Bausteinen
+(Tabelle~\ref{tab:aufbau}). Wir haben bewusst Funktionen gewählt und
+nur dort eine Klasse verwendet, wo es einen Zustand zu verwalten gibt, nämlich
+beim Cache. Eine Klasse für das gesamte Programm wäre möglich gewesen. Sie hätte
+aber nichts vereinfacht, weil die übrigen Bausteine keinen Zustand besitzen und
+sich dadurch einzeln testen lassen. Außerdem passt der Funktionsstil
+zum bereits bestehenden Skript.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Bausteine des Scanners}
+  \label{tab:aufbau}
+  \begin{tabular}{|l|p{8cm}|}
+    \hline
+    \textbf{Funktion / Klasse} & \textbf{Aufgabe} \\ \hline
+    \texttt{compile\_rules} & lädt und kompiliert die YARA-Regeln (unverändert aus dem Ausgangsskript) \\ \hline
+    \texttt{iter\_files} & durchläuft Ordner, lässt Ausschlüsse und Verknüpfungen aus \\ \hline
+    \texttt{scan\_file} & prüft eine Datei per Memory-Mapping, liefert Treffer und Fehler \\ \hline
+    \texttt{scan\_directory} & steuert den Ablauf, nutzt den Cache, fasst zusammen \\ \hline
+    \texttt{print\_result} & gibt das Ergebnis aus \\ \hline
+    \texttt{ScanCache}, \texttt{rules\_fingerprint} & speichern und verwerfen Ergebnisse \\ \hline
+  \end{tabular}
+\end{table}
+
+\subsection{Rekursive Traversierung mit Ausschlüssen}
+
+Zum Durchlaufen der Ordner verwenden wir \texttt{os.walk}. Die Funktion
+besucht die Ordner von oben nach unten. Das nutzen wir für die
+Ausschlüsse: Wer die Liste der Unterordner innerhalb der Schleife kürzt,
+verhindert, dass \texttt{os.walk} in diese Ordner absteigt. Ein ausgeschlossener
+Ordner wird dadurch gar nicht erst betreten und muss nicht nachträglich
+herausgefiltert werden. Quellcode~\ref{code:iterfiles} zeigt das Prinzip in
+vereinfachter Form.
+
+\begin{lstlisting}[language=Python, caption={Vereinfachte Ordner-Traversierung mit Ausschluessen}, label=code:iterfiles]
+def iter_files(root, exclude_dirs):
+    for dirpath, dirnames, filenames in os.walk(root):
+        # Liste kuerzen: os.walk steigt in entfernte Ordner nicht ab
+        dirnames[:] = [d for d in dirnames
+                       if d not in exclude_dirs
+                       and not is_link(os.path.join(dirpath, d))]
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if not os.path.islink(path):
+                yield path
 \end{lstlisting}
 
-Auf Listings verweist ihr mit \verb|\ref|: siehe Quellcode~\ref{code:beispiel}.
-Einzelne Bezeichner im Fließtext setzt ihr mit \verb|\texttt|, etwa
-\texttt{berechne\_gesamtpreis}.
+Verknüpfungen sind eine eigene Fehlerquelle. \texttt{os.walk} folgt symbolischen
+Links standardmäßig nicht. Windows-Junctions folgt es dagegen schon, und eine
+Junction, die auf einen übergeordneten Ordner zeigt, erzeugt eine
+Endlosschleife. Deshalb überspringt \texttt{iter\_files} alle Verknüpfungen
+ausdrücklich. Wir haben das mit einer echten Junction getestet. Ein
+defekter Symlink wurde mit der letzten Version allerdings nicht geprüft, was
+wir als offene Lücke betrachten.
 
-\subsection{Ein Detail der Umsetzung}
+\subsection{Ausschlussordner und ihr Risiko}
 
-Beschreibt hier ein konkretes Problem und wie ihr es gelöst habt.
+Ausschlüsse sparen Zeit, weil große Ordner mit bekanntermaßen unkritischem
+Inhalt, etwa Programmbibliotheken oder Paketverzeichnisse, nicht durchsucht
+werden müssen. Der Preis ist eine Lücke in der Abdeckung: Was in einem
+ausgeschlossenen Ordner liegt, wird nie geprüft. Schadsoftware kann diese
+Lücke gezielt nutzen und sich dort ablegen. Wir behandeln Ausschlüsse deshalb
+als bewusste Entscheidung des Anwenders und nicht als stillschweigende
+Voreinstellung. Für den praktischen Einsatz ist es sinnvoll, die
+ausgeschlossenen Ordner im Ergebnis aufzuführen, damit nachvollziehbar
+bleibt, was nicht untersucht wurde.
 
-\section{Umsetzung Teilbereich B}
-\abschnittsautor{V. Vorlage}
+\subsection{Prüfung einer Datei per Memory-Mapping}
 
-Jedes Teammitglied dokumentiert seinen eigenen Teil. Den Verfasser stellt ihr
-direkt nach \verb|\section| mit \verb|\abschnittsautor| um -- das geht pro
-Unterkapitel, nicht nur pro Kapitel. Teilen sich zwei Abschnitte eine Seite,
-nennt die Kopfzeile beide.
+Für die Prüfung einer einzelnen Datei standen zwei Alternativen zur Wahl. Die
+erste liest die Datei mit \texttt{f.read()} vollständig in den Speicher. Die
+zweite blendet den Inhalt per Memory-Mapping in den Adressraum ein. Wir haben
+uns für das Memory-Mapping entschieden, weil große Dateien dadurch nicht vorab
+komplett eingelesen werden müssen. Das Betriebssystem lädt die benötigten Teile
+erst bei Bedarf nach. Bei einem Scanner, der beliebige Ordner durchsucht und
+dabei auch sehr große Dateien antreffen kann, ist das die robustere Wahl.
+
+\begin{lstlisting}[language=Python, caption={Vereinfachte Pruefung einer Datei}, label=code:scanfile]
+def scan_file(rules, path):
+    try:
+        with open(path, "rb") as f:
+            if os.fstat(f.fileno()).st_size == 0:
+                return [], None          # leere Datei: nichts zu pruefen
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                matches = rules.match(data=mm)   # Inhalt, nicht Pfad
+        return matches, None
+    except Exception as exc:
+        return [], f"{path}: {exc}"      # Fehler melden, nicht abbrechen
+\end{lstlisting}
+
+\subsection{Das Umlaut-Problem}
+\label{sec:umlaut}
+
+Beim Testen von Version~1 fiel auf, dass Dateien mit einem Umlaut im Pfad nicht
+geöffnet werden konnten. Der Grund war, dass YARA den Pfad selbst öffnen sollte
+und mit Sonderzeichen nicht zurechtkam. Gravierender war die Folge:
+Der ursprüngliche Scan meldete diese Dateien nach einer Warnung als
+\enquote{sauber}. Eine Datei, die gar nicht geprüft wurde, galt also als
+unbedenklich. Bei einem Sicherheitswerkzeug ist das der schlimmste denkbare
+Fehler, weil er ein falsches Gefühl von Sicherheit erzeugt.
+
+Wir haben das Problem an der Ursache behoben. Statt des Pfades übergeben wir
+YARA den Dateiinhalt (\texttt{data=}). Python öffnet die Datei selbst und
+verarbeitet den Pfad dabei korrekt. Dieselbe Lösung passt zum Memory-Mapping
+aus dem vorigen Abschnitt, weil der eingeblendete Inhalt ohnehin direkt
+übergeben wird.
+
+\subsection{Fehlertoleranz}
+
+Aus dem Umlaut-Problem haben wir einen Grundsatz abgeleitet: Ein Fehler bei
+einer Datei darf den Scan nicht abbrechen, und \enquote{nicht geprüft} ist nicht
+dasselbe wie \enquote{sauber}. \texttt{scan\_file} gibt deshalb immer zwei
+getrennte Informationen zurück, nämlich die Treffer und einen möglichen Fehler.
+Das Gesamtergebnis weist die nicht geprüften Dateien ausdrücklich aus. Getestet
+haben wir diesen Fall mit einer leeren Datei, einer gesperrten Datei und einem
+Ordner ohne Leserecht.
+
+\subsection{Sonderfälle beim Zugriff auf Dateien}
+
+Neben dem Umlaut-Problem gibt es weitere Situationen, in denen eine Datei nicht
+ohne Weiteres gelesen werden kann. Eine leere Datei lässt sich nicht per
+Memory-Mapping einblenden, weil es nichts abzubilden gibt. \texttt{scan\_file}
+prüft die Größe deshalb vorab (Quellcode~\ref{code:scanfile}). Eine gesperrte
+Datei, die ein anderes Programm gerade exklusiv geöffnet hat, löst beim Öffnen
+eine Ausnahme aus. Diese wird abgefangen und als Fehler zur Datei vermerkt.
+
+Ordner ohne Leserecht sind ein eigener Fall. \texttt{os.walk} überspringt Ordner,
+die sich nicht auflisten lassen, standardmäßig ohne jede Meldung. Ein Scanner
+muss solche Ordner deshalb ausdrücklich als nicht geprüft kennzeichnen.
+Andernfalls entsteht derselbe falsche Eindruck wie beim Umlaut-Problem, nämlich
+dass etwas als unbedenklich gilt, das nie angesehen wurde.
+
+\subsection{Tests und Messungen}
+
+Die letzte Version haben wir mit 25 automatischen Prüfungen getestet. Sie
+decken unter anderem Umlaute im Pfad, leere und gesperrte Dateien, Ordner ohne
+Leserecht, Junctions, Ausschlüsse, das Cache-Verhalten und fehlerhafte Regeln
+ab. Außerdem lieferte Version~2 bei 31 Dateien dieselben Treffer wie die
+vorherige Version, sodass die Vereinfachung des Codes nichts verändert hat.
+
+Für die Messungen verwendeten wir den Ordner \texttt{Test/} mit 32 Dateien. Ein
+Programmlauf ohne Cache dauerte etwa 35~Sekunden, mit vollem Cache etwa
+2~Sekunden. Von den 32 Dateien lösten 29 mindestens eine Regel aus. Das
+bedeutet nicht, dass es sich um 29 Schadprogramme handelt: Ein Treffer
+besagt nur, dass eine Regel zutrifft, und manche Regeln beschreiben bloß
+Eigenschaften wie eine URL oder eine IP-Adresse. Die Treffer müssen daher als
+Hinweise gelesen werden und nicht als Urteil.
+
+\subsection{Aussagekraft der Messungen}
+
+Die Messwerte haben Grenzen, die wir bei der Bewertung berücksichtigen. Alle
+Zeiten stammen aus einem einzigen Ordner mit 32 Dateien und aus einzelnen
+Läufen. Solche Einzelmessungen schwanken, etwa durch Hintergrundprozesse oder
+weil das Betriebssystem bereits gelesene Dateien im Arbeitsspeicher
+zwischenspeichert und ein zweiter Lauf davon profitiert. Die Messungen müssen
+deshalb mehrfach wiederholt und gemittelt werden, bevor sie als belastbar
+gelten.
+
+Die Größenordnungen sind trotzdem aussagekräftig. Der volle Cache verkürzt den
+Programmlauf von etwa 35 auf etwa 2~Sekunden, also um mehr als das
+Fünfzehnfache. Das Überspringen der Index-Dateien würde die Scanzeit von 30,3
+auf 24,8~Sekunden senken, das sind rund 18~Prozent. Ein gemeinsames Regelobjekt
+brächte sie auf 7,5~Sekunden, also auf etwa ein Viertel. Zu beachten ist, dass
+der Programmlauf und die Scanzeit unterschiedliche Messgrößen sind und sich
+nicht direkt vergleichen lassen. Ob sich die Werte auf größere Ordner
+übertragen lassen, haben wir nicht untersucht.
+
+\subsection{Analyse der Regeln}
+
+Die lange Laufzeit von etwa 30~Sekunden für nur 32 Dateien hat uns veranlasst,
+die Regeln genauer zu untersuchen, zunächst ohne sie zu ändern.
+Tabelle~\ref{tab:regeln} zeigt die Ergebnisse.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Ergebnisse der Regel-Analyse}
+  \label{tab:regeln}
+  \begin{tabular}{|l|r|}
+    \hline
+    \textbf{Messung} & \textbf{Ergebnis} \\ \hline
+    Regeldateien geladen & 505 \\ \hline
+    Regeldateien fehlerhaft & 58 \\ \hline
+    Regeldateien per Name übersprungen & 2 \\ \hline
+    Doppelt geladene Regeln & 9.727 \\ \hline
+    Scanzeit heute & 30,3~s \\ \hline
+    Scanzeit ohne Index-Dateien & 24,8~s \\ \hline
+    Scanzeit mit einem gemeinsamen Regelobjekt & 7,5~s \\ \hline
+  \end{tabular}
+\end{table}
+
+Auffällig sind die 9.727 doppelt geladenen Regeln, weil dieselbe Regel über
+mehrere Dateien hinweg mehrfach vorkommt. Die letzten beiden Zeitwerte sind
+nur gemessen und noch nicht eingebaut. Ein gemeinsames Regelobjekt würde die
+Scanzeit auf etwa ein Viertel senken und ist deshalb die vielversprechendste
+Verbesserung. Da es sich um Einzelmessungen handelt, müssen die Zeiten vor einer
+endgültigen Aussage mehrfach wiederholt werden.
+
+\subsection{Auswirkungen fehlerhafter und fehlender Regeln}
+
+Fehlerhafte Regeldateien sind kein reines Schönheitsproblem. Eine Regel, die
+nicht kompiliert, fehlt bei der Erkennung, auch wenn der Scanner ohne Abbruch
+weiterläuft. Die 58 fehlerhaften Regeldateien bedeuten deshalb, dass die Zahl der
+vorhandenen Regeln größer ist als die Zahl der tatsächlich wirksamen. Außerdem
+werden 8~Dateien im Ordner \texttt{malware/} nicht geladen, und eine
+Regeldatei für Webshells fehlt.
+
+Die Erkennung ist damit schwächer, als es die Zahl von 505 geladenen
+Regeldateien vermuten lässt. Ein Scanner, der trotz defekter Regeln startet,
+sollte diese Lücke im Ergebnis ausweisen und nicht verschweigen. Das entspricht
+dem Grundsatz aus dem ersten Teil, dass \enquote{nicht geprüft} nicht
+\enquote{sauber} bedeutet. Das Aktivieren der fehlenden Regeln steht deshalb
+weit oben auf unserer Liste der nächsten Schritte.
+
+\subsection{Grenzen und offene Punkte}
+\label{sec:grenzen}
+
+Der Scanner hat Grenzen, die wir offen benennen. Größe und mtime lassen sich
+fälschen, und auch die Cache-Datei lässt sich manipulieren. Schadsoftware kann
+sich zudem in ausgeschlossenen Ordnern verstecken. Hinzu kommt, dass 8~Dateien im
+Ordner \texttt{malware/} nicht geladen werden und eine Regeldatei für Webshells
+fehlt. Die Erkennung ist daher unvollständig. Das ist auch der Grund, warum die
+signaturbasierte Phase allein nicht genügt: Polymorphe Schadsoftware
+verändert oder verschlüsselt ihren Code und umgeht damit feste Suchmuster. Das
+begründet die Phasen~2 und~3.
+
+Offen sind noch das Überspringen der Index-Dateien, ein gemeinsames
+Regelobjekt, das Aktivieren der fehlenden Regeln und die Trennung der Treffer in
+die Stufen \enquote{Verdacht} und \enquote{Info}, um Fehlalarme besser
+einzuordnen.

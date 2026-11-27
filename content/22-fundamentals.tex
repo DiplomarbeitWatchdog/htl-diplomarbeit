@@ -111,6 +111,36 @@ Header-Informationen~\cite{ember-paper}. Diese Merkmale bilden gemeinsam
 den Eingabevektor für das Modell und ersetzen die starre
 Signaturprüfung durch eine lernbasierte, verallgemeinerbare Erkennung.
 
+\subsection{Bewertung der Erkennungsqualität}
+
+Ob ein Erkennungsverfahren brauchbar ist, lässt sich nicht allein an der
+Zahl entdeckter Schadprogramme ablesen. Bei jeder Entscheidung können zwei
+Fehler auftreten: Ein Fehlalarm (False Positive) stuft eine harmlose Datei
+als bösartig ein, eine verpasste Erkennung (False Negative) lässt
+Schadsoftware unbemerkt passieren. Beide Fehler haben unterschiedliche
+Folgen. Ein Fehlalarm kann ein wichtiges Programm blockieren oder
+löschen, eine verpasste Erkennung im schlimmsten Fall ein ganzes System
+kompromittieren.
+
+Zur Bewertung werden deshalb mehrere Kennzahlen verwendet. Die Precision
+gibt an, welcher Anteil der als bösartig gemeldeten Dateien tatsächlich
+bösartig ist. Der Recall gibt an, welcher Anteil der tatsächlich
+bösartigen Dateien gefunden wird. Der F1-Wert fasst beide Größen in einer
+einzigen Zahl zusammen. Die einfache Trefferquote (Accuracy) allein kann
+dagegen täuschen: In realen Datenmengen überwiegen harmlose Dateien oft
+deutlich. Ein Modell, das jede Datei als harmlos einstuft, hätte dann eine
+hohe Trefferquote, würde aber keine einzige Schadsoftware finden. Das
+zeigt, warum der Recall bei einem Antivirenprogramm besonders wichtig ist.
+
+Zwischen Precision und Recall besteht ein Zielkonflikt. Ein strengerer
+Schwellenwert des Modells meldet weniger Fehlalarme, übersieht dafür aber
+mehr Schadsoftware, ein lockerer Schwellenwert wirkt umgekehrt. Maßnahmen
+wie das Whitelisting aus dem vorigen Abschnitt senken die Zahl der
+Fehlalarme, ohne den Recall zu verschlechtern, weil bekannte harmlose
+Dateien gar nicht erst bewertet werden.
+
+
+
 \pagebreak 
 \abschnittsautor{Dervishi Drilon}
 \section{Verhaltensbasierte Überwachung und Sequenzanalyse}
@@ -206,3 +236,30 @@ damit rechnen kann. Diese Aufbereitung entspricht im Verhaltensbereich
 dem, was die Merkmalsextraktion (Abschnitt zuvor) für statische Dateien
 leistet: Sie macht rohe, heterogene Daten für ein lernbasiertes Modell
 nutzbar.
+\subsection{Grenzen der Verhaltensanalyse}
+
+Auch die verhaltensbasierte Überwachung ist keine vollständige Lösung.
+Moderne Schadsoftware versucht häufig zu erkennen, ob sie in einer Sandbox
+oder virtuellen Maschine läuft, etwa anhand typischer Treiber, Gerätenamen
+oder fehlender Benutzeraktivität, und verhält sich in diesem Fall
+unauffällig. Andere Samples warten lange, bevor sie ihre Schadfunktion
+ausführen, sodass die begrenzte Laufzeit einer Sandbox nicht ausreicht, um
+das bösartige Verhalten zu beobachten. Auch das Einklinken von Werkzeugen
+wie Frida kann von Programmen bemerkt werden, die ihren eigenen Speicher
+auf Veränderungen prüfen.
+
+Hinzu kommen praktische Kosten. Jedes protokollierte Ereignis und jeder
+Hook verbraucht Rechenzeit und Speicherplatz. Die Menge der Daten, die ein
+laufendes System erzeugt, ist groß, und nur ein kleiner Teil davon ist für
+die Erkennung relevant. Die Konfiguration muss daher so gewählt werden,
+dass genügend Informationen für die Sequenzanalyse vorliegen, das System
+aber nicht spürbar verlangsamt wird.
+
+Ein weiterer Punkt sind Fehlalarme. Auch legitime Programme zeigen
+Verhalten, das auf den ersten Blick verdächtig wirkt: Installationsprogramme
+schreiben viele Dateien und ändern Autostart-Einträge, Backup-Software liest
+und verändert große Mengen an Dateien. Die Verhaltensanalyse ersetzt die
+signaturbasierte Phase deshalb nicht, sondern ergänzt sie. Erst das
+Zusammenspiel aus Whitelist, statischer Erkennung und Verhaltensanalyse
+liefert eine Entscheidung, die sowohl verlässlich als auch praxistauglich
+ist.
